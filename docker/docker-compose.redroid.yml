@@ -1,0 +1,37 @@
+# Headless Android in Docker via Redroid (https://github.com/remote-android/redroid-doc).
+#
+# Host requirements (Linux kernel with binder):
+#   sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
+#   (Ubuntu: sudo apt install linux-modules-extra-$(uname -r) first)
+# macOS / Windows: run inside a Linux VM or WSL2 with a binder-enabled kernel.
+#
+# Usage:
+#   docker compose -f docker/docker-compose.redroid.yml up -d
+#   adb connect 127.0.0.1:5555
+# or simply: droidpilot boot --redroid --android-version 14
+#
+# Override with env vars: REDROID_IMAGE, REDROID_PORT, REDROID_WIDTH, REDROID_HEIGHT, REDROID_DPI.
+name: droidpilot-redroid
+
+services:
+  redroid:
+    image: ${REDROID_IMAGE:-redroid/redroid:14.0.0-latest}
+    container_name: droidpilot-redroid
+    privileged: true # required by Redroid (binder, ashmem, cgroups)
+    restart: unless-stopped
+    # Bound to localhost: Redroid's adbd accepts connections without authorization.
+    ports:
+      - "127.0.0.1:${REDROID_PORT:-5555}:5555"
+    volumes:
+      - redroid-data:/data
+    command:
+      - androidboot.redroid_width=${REDROID_WIDTH:-1080}
+      - androidboot.redroid_height=${REDROID_HEIGHT:-2340}
+      - androidboot.redroid_dpi=${REDROID_DPI:-440}
+      - androidboot.redroid_fps=60
+      - androidboot.redroid_gpu_mode=guest
+      - androidboot.use_memfd=true
+    # No healthcheck: the image has no /bin/sh. DroidPilot polls sys.boot_completed over ADB.
+
+volumes:
+  redroid-data:

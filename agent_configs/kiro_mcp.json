@@ -1,0 +1,29 @@
+{
+  "mcpServers": {
+    "droidpilot": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/vcreator63722-cloud/DroidPilot",
+        "droidpilot-mcp"
+      ],
+      "env": {
+        "DROIDPILOT_ARTIFACT_DIR": "droidpilot_artifacts",
+        "DROIDPILOT_SCREENSHOT_MAX_DIM": "1280"
+      },
+      "disabled": false,
+      "autoApprove": [
+        "doctor",
+        "list_devices",
+        "get_screen",
+        "get_current_app",
+        "get_crashes",
+        "get_logs",
+        "get_performance",
+        "list_packages",
+        "list_permissions",
+        "list_avds"
+      ]
+    }
+  }
+}

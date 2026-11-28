@@ -1,0 +1,657 @@
+"""QA sessions, autonomous exploration, monkey stress tests and Markdown reports.
+
+Also hosts :class:`DroidPilot`, the facade that wires every subsystem together and
+is shared by the MCP server and the CLI.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import platform
+import random
+import re
+import shutil
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from droidpilot import __version__
+from droidpilot.actions import ActionEngine
+from droidpilot.adb_manager import AdbManager, DroidPilotError, adb_binary, validate_package
+from droidpilot.config import Settings, get_settings
+from droidpilot.diagnostics import Diagnostics
+from droidpilot.emulator_manager import EmulatorManager
+from droidpilot.models import (
+    ActionResult,
+    CrashEvent,
+    DeviceInfo,
+    Finding,
+    PerfSnapshot,
+    QAReport,
+    Severity,
+    TestStep,
+    UIElement,
+    Verdict,
+    utcnow,
+)
+from droidpilot.perception import Perception
+
+log = logging.getLogger(__name__)
+
+# Labels the explorer will not tap unless allow_destructive=True.
+DESTRUCTIVE_WORDS = re.compile(
+    r"\b(log ?out|sign ?out|delete|remove|erase|reset|uninstall|deactivate|purchase|buy|pay|checkout|subscribe|"
+    r"unsubscribe|send|post|publish|call|report)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_monkey_output(output: str) -> dict[str, Any]:
+    result: dict[str, Any] = {"crashed": False, "anr": False, "aborted": False}
+    m = re.search(r"Events injected:\s*(\d+)", output)
+    result["events_injected"] = int(m.group(1)) if m else None
+    crash = re.search(r"// CRASH: ([\w.:]+) \(pid (\d+)\)", output)
+    if crash:
+        result.update(crashed=True, crash_package=crash.group(1), crash_pid=int(crash.group(2)))
+    short = re.search(r"// Short Msg: (.+)", output)
+    if short:
+        result["short_msg"] = short.group(1).strip()
+    long_msg = re.search(r"// Long Msg: (.+)", output)
+    if long_msg:
+        result["long_msg"] = long_msg.group(1).strip()
+    if "// NOT RESPONDING:" in output or re.search(r"^ANR in ", output, re.MULTILINE):
+        result["anr"] = True
+    if "Monkey aborted" in output:
+        result["aborted"] = True
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Session
+# ---------------------------------------------------------------------------
+
+
+class QASession:
+    def __init__(self, session_id: str, package: str, serial: str, directory: Path, device: DeviceInfo | None) -> None:
+        self.id = session_id
+        self.package = package
+        self.serial = serial
+        self.dir = directory
+        self.device = device
+        self.started_at = utcnow()
+        self.steps: list[TestStep] = []
+        self.findings: list[Finding] = []
+        self.notes: list[str] = []
+        self.perf_samples: list[PerfSnapshot] = []
+        self.recordings: list[str] = []
+        self.crash_cursor = 0
+        self.setup_failed = False
+        self.lock = threading.Lock()
+
+    @property
+    def screens_dir(self) -> Path:
+        return self.dir / "screens"
+
+    def record(self, result: ActionResult, params: dict[str, Any] | None = None) -> TestStep:
+        with self.lock:
+            step = TestStep(
+                index=len(self.steps) + 1,
+                action=result.action,
+                params=params or {},
+                success=result.success,
+                message=result.message,
+                screenshot=next((a for a in result.artifacts if a.endswith((".jpg", ".png"))), None),
+                crashes=[c.seq for c in result.new_crashes],
+                duration_ms=result.duration_ms,
+            )
+            self.steps.append(step)
+            if result.perf:
+                self.perf_samples.append(result.perf)
+            return step
+
+
+# ---------------------------------------------------------------------------
+# Report rendering
+# ---------------------------------------------------------------------------
+
+
+def _rel(path: str | None, base: Path) -> str | None:
+    if not path:
+        return None
+    try:
+        return Path(path).resolve().relative_to(base.resolve()).as_posix()
+    except ValueError:
+        return Path(path).as_posix()
+
+
+def render_report_markdown(report: QAReport, base_dir: Path) -> str:
+    icon = {Verdict.PASS: "✅", Verdict.FAIL: "❌", Verdict.INCONCLUSIVE: "⚠️"}[report.verdict]
+    duration = ""
+    if report.ended_at:
+        duration = f"{(report.ended_at - report.started_at).total_seconds():.0f}s"
+    lines: list[str] = [
+        f"# QA Report — `{report.package}`",
+        "",
+        f"**Verdict:** {icon} **{report.verdict.value}**  ",
+        f"**Session:** `{report.session_id}`  ",
+        f"**Started:** {report.started_at.isoformat(timespec='seconds')}  ",
+        f"**Duration:** {duration or 'n/a'}  ",
+        f"**Generated by:** DroidPilot-MCP {__version__}",
+        "",
+    ]
+    if report.device:
+        d = report.device
+        lines += [
+            "## Device",
+            "",
+            "| Serial | Type | Model | Android | ABI | Screen |",
+            "|---|---|---|---|---|---|",
+            f"| `{d.serial}` | {d.kind.value} | {d.manufacturer or ''} {d.model or ''} | "
+            f"{d.android_version or '?'} (API {d.sdk or '?'}) | {d.abi or '?'} | {d.screen_width}x{d.screen_height} |",
+            "",
+        ]
+    failed_steps = [s for s in report.steps if not s.success]
+    java = sum(1 for c in report.crashes if c.type.value == "java_crash")
+    native = sum(1 for c in report.crashes if c.type.value == "native_crash")
+    anrs = sum(1 for c in report.crashes if c.type.value == "anr")
+    max_pss = max(
+        (p.meminfo.total_pss_kb for p in report.perf_samples if p.meminfo and p.meminfo.total_pss_kb), default=None
+    )
+    jank = [p.gfxinfo.janky_percent for p in report.perf_samples if p.gfxinfo and p.gfxinfo.janky_percent is not None]
+    lines += [
+        "## Summary",
+        "",
+        "| Metric | Value |",
+        "|---|---|",
+        f"| Steps executed | {len(report.steps)} ({len(failed_steps)} failed) |",
+        f"| Java crashes | {java} |",
+        f"| Native crashes | {native} |",
+        f"| ANRs | {anrs} |",
+        f"| Logged exceptions (non-fatal) | {len(report.errors)} |",
+        f"| Findings | {len(report.findings)} |",
+        f"| Peak PSS | {f'{max_pss / 1024:.1f} MB' if max_pss else 'n/a'} |",
+        f"| Worst jank | {f'{max(jank):.1f}%' if jank else 'n/a'} |",
+        "",
+    ]
+    if report.crashes:
+        lines += ["## 🔥 Crashes & ANRs", ""]
+        for c in report.crashes:
+            culprit = c.app_frames(report.package)
+            lines += [
+                f"### #{c.seq} {c.type.value.replace('_', ' ').upper()} — {c.exception_class or ''}".rstrip(" —"),
+                "",
+                f"- **Process:** `{c.package}` (pid {c.pid}) at `{c.timestamp}`",
+                f"- **Headline:** {c.headline}",
+            ]
+            if culprit:
+                lines.append(f"- **Start fixing at:** `{culprit[0].removeprefix('at ')}`")
+            lines += ["", "```text", c.raw.strip() or c.summary(), "```", ""]
+    if report.findings:
+        lines += ["## Findings", "", "| Severity | Title | Details |", "|---|---|---|"]
+        for f in report.findings:
+            shot = f" ([screenshot]({_rel(f.screenshot, base_dir)}))" if f.screenshot else ""
+            lines.append(f"| {f.severity.value} | {f.title} | {f.details.replace('|', '/')}{shot} |")
+        lines.append("")
+    if report.errors:
+        lines += ["## Logged exceptions (non-fatal)", ""]
+        for e in report.errors[:25]:
+            lines += [f"- `{e.timestamp}` {e.headline}"]
+        if len(report.errors) > 25:
+            lines.append(f"- … {len(report.errors) - 25} more (see report.json)")
+        lines.append("")
+    if report.steps:
+        lines += ["## Steps", "", "| # | Action | Result | Details | Screen |", "|---|---|---|---|---|"]
+        for s in report.steps:
+            status = "✅" if s.success else "❌"
+            crash = f" 🔥#{','.join(map(str, s.crashes))}" if s.crashes else ""
+            shot = f"[view]({_rel(s.screenshot, base_dir)})" if s.screenshot else ""
+            msg = s.message.replace("|", "/").replace("\n", " ")[:160]
+            lines.append(f"| {s.index} | `{s.action}` | {status}{crash} | {msg} | {shot} |")
+        lines.append("")
+    if report.perf_samples:
+        lines += [
+            "## Performance",
+            "",
+            "| Time | PSS (MB) | Java (MB) | Native (MB) | Frames | Jank % | p90 (ms) | FPS |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+
+        def mb(v: int | None) -> str:
+            return f"{v / 1024:.1f}" if v else "–"
+
+        for p in report.perf_samples:
+            m, g = p.meminfo, p.gfxinfo
+            lines.append(
+                f"| {p.timestamp.strftime('%H:%M:%S')} | {mb(m.total_pss_kb if m else None)} | "
+                f"{mb(m.java_heap_kb if m else None)} | {mb(m.native_heap_kb if m else None)} | "
+                f"{g.total_frames if g and g.total_frames is not None else '–'} | "
+                f"{g.janky_percent if g and g.janky_percent is not None else '–'} | "
+                f"{g.p90_ms if g and g.p90_ms is not None else '–'} | {g.fps if g and g.fps else '–'} |"
+            )
+        lines.append("")
+    if report.recordings:
+        lines += ["## Recordings", ""] + [f"- [{Path(r).name}]({_rel(r, base_dir)})" for r in report.recordings] + [""]
+    if report.notes:
+        lines += ["## Notes", ""] + [f"- {n}" for n in report.notes] + [""]
+    lines += [
+        "## Next steps for the coding agent",
+        "",
+        "1. Fix the top crash first: open the file at the *Start fixing at* frame.",
+        "2. Rebuild (`./gradlew assembleDebug`), reinstall with `install_apk`, and rerun the failing steps.",
+        "3. Re-run this QA session and confirm the verdict is PASS.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+
+class QARunner:
+    def __init__(
+        self,
+        adb: AdbManager,
+        perception: Perception,
+        diagnostics: Diagnostics,
+        actions: ActionEngine,
+        settings: Settings | None = None,
+    ) -> None:
+        self.adb = adb
+        self.perception = perception
+        self.diagnostics = diagnostics
+        self.actions = actions
+        self.settings = settings or get_settings()
+        self.sessions: dict[str, QASession] = {}
+        self._active: dict[str, str] = {}  # serial -> session id
+        self._lock = threading.Lock()
+        actions.observers.append(self._on_action)
+
+    # observers ------------------------------------------------------------------------
+    def _on_action(self, serial: str, result: ActionResult) -> None:
+        session = self.active_session(serial)
+        if session is not None:
+            session.record(result, params=result.details.get("params", {}))
+
+    def active_session(self, serial: str | None = None) -> QASession | None:
+        try:
+            serial = self.adb.resolve_serial(serial)
+        except DroidPilotError:
+            return None
+        with self._lock:
+            sid = self._active.get(serial)
+            return self.sessions.get(sid) if sid else None
+
+    # lifecycle ------------------------------------------------------------------------
+    def start_session(
+        self,
+        package: str,
+        serial: str | None = None,
+        apk_path: str | None = None,
+        clear_data: bool = True,
+        launch: bool = True,
+        record_video: bool = False,
+        name: str = "",
+    ) -> tuple[QASession, list[ActionResult]]:
+        package = validate_package(package)
+        serial = self.adb.resolve_serial(serial)
+        existing = self.active_session(serial)
+        if existing is not None:
+            raise DroidPilotError(f"Session {existing.id} is already active on {serial}; end it first.")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        safe_name = re.sub(r"[^\w\-]", "_", name)[:40] if name else ""
+        session_id = f"{stamp}-{package.rsplit('.', 1)[-1]}" + (f"-{safe_name}" if safe_name else "")
+        directory = self.settings.ensure_artifact_dir() / "sessions" / session_id
+        for sub in ("screens", "crashes", "recordings"):
+            (directory / sub).mkdir(parents=True, exist_ok=True)
+        try:
+            device = self.adb.device_info(serial, refresh=True)
+        except Exception:
+            device = None
+        session = QASession(session_id, package, serial, directory, device)
+        session.crash_cursor = self.diagnostics.cursor(serial)
+        with self._lock:
+            self.sessions[session_id] = session
+            self._active[serial] = session_id
+        self.perception.out_dirs[serial] = session.screens_dir
+        setup: list[ActionResult] = []
+        if apk_path:
+            res = self.adb.install_apk(apk_path, serial)
+            session.record(res, {"apk_path": apk_path})
+            setup.append(res)
+            if not res.success:
+                session.setup_failed = True
+                session.findings.append(
+                    Finding(severity=Severity.CRITICAL, title="APK install failed", details=res.message)
+                )
+                return session, setup
+        if record_video:
+            try:
+                session.recordings.append(self.diagnostics.start_recording(serial, out_dir=directory / "recordings"))
+            except Exception as exc:
+                session.notes.append(f"Screen recording unavailable: {exc}")
+        if launch:
+            res = self.actions.launch_app(package, serial=serial, clear_data=clear_data)
+            setup.append(res)
+            if not res.success:
+                session.setup_failed = True
+            self.sample_perf(session)
+        return session, setup
+
+    def get_session(self, session_id: str | None = None, serial: str | None = None) -> QASession:
+        if session_id:
+            session = self.sessions.get(session_id)
+            if session is None:
+                raise DroidPilotError(f"Unknown session {session_id!r}.")
+            return session
+        session = self.active_session(serial)
+        if session is None:
+            raise DroidPilotError("No active QA session. Call start_qa_session first.")
+        return session
+
+    def sample_perf(self, session: QASession, reset_frames: bool = False) -> PerfSnapshot:
+        snap = self.diagnostics.perf_snapshot(session.package, session.serial, reset_frames=reset_frames)
+        with session.lock:
+            session.perf_samples.append(snap)
+        return snap
+
+    def add_finding(
+        self,
+        title: str,
+        severity: str = "medium",
+        details: str = "",
+        session_id: str | None = None,
+        serial: str | None = None,
+        attach_screenshot: bool = True,
+    ) -> Finding:
+        session = self.get_session(session_id, serial)
+        shot = None
+        if attach_screenshot:
+            cap = self.perception.last(session.serial)
+            shot = cap.state.annotated_path or cap.state.screenshot_path if cap else None
+        finding = Finding(severity=Severity(severity.lower()), title=title, details=details, screenshot=shot)
+        with session.lock:
+            session.findings.append(finding)
+        return finding
+
+    def end_session(self, session_id: str | None = None, serial: str | None = None) -> QAReport:
+        session = self.get_session(session_id, serial)
+        if self.diagnostics.recording_active(session.serial):
+            pulled = self.diagnostics.stop_recording(session.serial)
+            session.recordings = [r for r in session.recordings if Path(r).exists()]
+            if pulled and pulled not in session.recordings:
+                session.recordings.append(pulled)
+            session.recordings = [r for r in session.recordings if Path(r).exists()]
+        try:
+            self.sample_perf(session)
+        except Exception as exc:
+            session.notes.append(f"Final perf sample failed: {exc}")
+        watcher = self.diagnostics.watcher(session.serial)
+        time.sleep(0.5)
+        watcher.flush_pending()
+        events = watcher.events_since(session.crash_cursor, package=session.package, include_errors=True)
+        crashes = [e for e in events if e.type.is_fatal]
+        errors = [e for e in events if not e.type.is_fatal]
+        for c in crashes:
+            (session.dir / "crashes" / f"{c.seq:03d}-{c.type.value}.txt").write_text(
+                c.raw or c.summary(), encoding="utf-8"
+            )
+        blocking = [f for f in session.findings if f.severity in (Severity.CRITICAL, Severity.HIGH)]
+        if crashes or blocking or session.setup_failed:
+            verdict = Verdict.FAIL
+        elif session.steps:
+            verdict = Verdict.PASS
+        else:
+            verdict = Verdict.INCONCLUSIVE
+        report = QAReport(
+            session_id=session.id,
+            package=session.package,
+            device=session.device,
+            started_at=session.started_at,
+            ended_at=utcnow(),
+            verdict=verdict,
+            steps=session.steps,
+            crashes=crashes,
+            errors=errors,
+            perf_samples=session.perf_samples,
+            findings=session.findings,
+            recordings=session.recordings,
+            notes=session.notes,
+        )
+        md_path, json_path = session.dir / "qa_report.md", session.dir / "report.json"
+        report.report_path, report.json_path = str(md_path), str(json_path)
+        md_path.write_text(render_report_markdown(report, session.dir), encoding="utf-8")
+        json_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        with self._lock:
+            if self._active.get(session.serial) == session.id:
+                del self._active[session.serial]
+        self.perception.out_dirs.pop(session.serial, None)
+        return report
+
+    # stress & exploration -------------------------------------------------------------
+    def run_monkey(
+        self,
+        package: str,
+        events: int = 500,
+        throttle_ms: int = 100,
+        seed: int | None = None,
+        serial: str | None = None,
+    ) -> ActionResult:
+        package = validate_package(package)
+        serial = self.adb.resolve_serial(serial)
+        events = max(1, min(int(events), 100_000))
+        throttle_ms = max(0, min(int(throttle_ms), 5000))
+        seed = int(seed) if seed is not None else random.randint(1, 1_000_000)
+        timeout = events * (throttle_ms + 20) / 1000 + 120
+
+        def run() -> tuple[bool, str, dict[str, Any]]:
+            out = self.adb.shell(
+                f"monkey -p {package} -s {seed} --throttle {throttle_ms} --pct-syskeys 0 "
+                f"--pct-appswitch 5 -v -v {events}",
+                serial,
+                timeout=timeout,
+            )
+            parsed = parse_monkey_output(out)
+            parsed["seed"] = seed
+            ok = not (parsed["crashed"] or parsed["anr"])
+            msg = f"monkey injected {parsed.get('events_injected')} / {events} events (seed {seed})"
+            if not ok:
+                msg += f" — {'CRASH' if parsed['crashed'] else 'ANR'}: {parsed.get('short_msg', '')}"
+            return ok, msg, parsed
+
+        return self.actions._execute("monkey_test", serial, run, observe=True, settle=1.0)
+
+    def explore(
+        self,
+        package: str,
+        serial: str | None = None,
+        max_steps: int = 30,
+        seed: int | None = None,
+        clear_data: bool = True,
+        allow_destructive: bool = False,
+        text_input: str = "DroidPilot test",
+        record_video: bool = False,
+        apk_path: str | None = None,
+    ) -> QAReport:
+        """Autonomous crawler: tap every untried element, fill inputs, back out, relaunch after crashes."""
+        package = validate_package(package)
+        serial = self.adb.resolve_serial(serial)
+        rng = random.Random(seed)
+        session = self.active_session(serial)
+        own_session = session is None
+        if session is None:
+            session, _ = self.start_session(
+                package, serial, apk_path=apk_path, clear_data=clear_data, record_video=record_video, name="explore"
+            )
+            if session.setup_failed and apk_path:
+                return self.end_session(session.id)
+        tried: set[tuple[str, str]] = set()
+        filled: set[tuple[str, str]] = set()
+        screens: set[str] = set()
+        backs_in_a_row = 0
+        outside = 0
+        for _ in range(max(1, max_steps)):
+            cap = self.perception.last(serial) or self.perception.capture(serial)
+            state = cap.state
+            screens.add(state.ui_hash)
+            if state.package and state.package != package:
+                outside += 1
+                if outside >= 2:
+                    self.actions.launch_app(package, serial=serial, stop_first=False)
+                    outside = 0
+                else:
+                    self.actions.press_key("back", serial)
+                continue
+            outside = 0
+            screen_key = state.activity or state.ui_hash
+
+            def key(el: UIElement, screen: str = screen_key) -> tuple[str, str]:
+                return (screen, f"{el.class_name}|{el.resource_id}|{el.label}")
+
+            editable = [e for e in state.elements if e.is_editable and e.enabled and key(e) not in filled]
+            if editable:
+                el = editable[0]
+                filled.add(key(el))
+                self.actions.input_text(text_input, serial, som_id=el.som_id, clear=True)
+                continue
+            candidates = [
+                e
+                for e in state.elements
+                if e.enabled
+                and (e.clickable or e.checkable or e.long_clickable)
+                and not e.scrollable
+                and key(e) not in tried
+                and (allow_destructive or not DESTRUCTIVE_WORDS.search(e.label))
+            ]
+            if not candidates:
+                backs_in_a_row += 1
+                if backs_in_a_row > 3:
+                    break
+                self.actions.press_key("back", serial)
+                continue
+            backs_in_a_row = 0
+            el = candidates[0] if seed is None else rng.choice(candidates)
+            tried.add(key(el))
+            result = self.actions.tap(serial, som_id=el.som_id)
+            if result.new_crashes:
+                self.actions.launch_app(package, serial=serial, stop_first=True)
+        session.notes.append(
+            f"Explorer visited {len(screens)} distinct screens, tapped {len(tried)} elements, "
+            f"filled {len(filled)} inputs."
+        )
+        if own_session:
+            return self.end_session(session.id)
+        # Caller owns the session: return an interim report without closing it.
+        return QAReport(
+            session_id=session.id,
+            package=package,
+            device=session.device,
+            started_at=session.started_at,
+            steps=session.steps,
+            notes=session.notes,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Facade
+# ---------------------------------------------------------------------------
+
+
+class DroidPilot:
+    """Composition root shared by the MCP server and the CLI."""
+
+    def __init__(self, settings: Settings | None = None, adb: AdbManager | None = None) -> None:
+        self.settings = settings or get_settings()
+        self.adb = adb or AdbManager(self.settings)
+        self.emulators = EmulatorManager(self.adb, self.settings)
+        self.perception = Perception(self.adb, self.settings)
+        self.diagnostics = Diagnostics(self.adb, self.settings)
+        self.actions = ActionEngine(self.adb, self.perception, self.diagnostics, self.settings)
+        self.qa = QARunner(self.adb, self.perception, self.diagnostics, self.actions, self.settings)
+
+    def doctor(self) -> list[dict[str, Any]]:
+        checks: list[dict[str, Any]] = []
+
+        def add(name: str, ok: bool, detail: str, required: bool = True) -> None:
+            checks.append({"check": name, "ok": ok, "detail": detail, "required": required})
+
+        add("python", sys.version_info >= (3, 11), platform.python_version())
+        adb = adb_binary()
+        add("adb executable", adb is not None, adb or "not found (install platform-tools)", required=False)
+        version = self.adb.server_version()
+        add("adb server", version is not None, f"protocol v{version}" if version else "not reachable")
+        devices: list[DeviceInfo] = []
+        if version is not None:
+            try:
+                devices = self.adb.list_devices(detailed=False)
+            except Exception as exc:
+                add("devices", False, str(exc))
+        if version is not None:
+            online = [d for d in devices if d.state == "device"]
+            add(
+                "devices",
+                bool(online),
+                ", ".join(f"{d.serial} ({d.state})" for d in devices) or "none connected",
+                required=False,
+            )
+        try:
+            import uiautomator2  # noqa: F401
+
+            add("uiautomator2", True, "installed (agent auto-deploys on first use)", required=False)
+        except ImportError:
+            add("uiautomator2", False, "not installed — pure ADB fallback", required=False)
+        sdk = self.emulators.sdk_root()
+        add("android sdk", sdk is not None, str(sdk) if sdk else "not found (needed only for AVDs)", required=False)
+        emu = self.emulators.tool("emulator")
+        add("emulator", emu is not None, str(emu) if emu else "not found", required=False)
+        add(
+            "docker compose",
+            self.emulators.docker_compose_cmd() is not None,
+            shutil.which("docker") or "not found (needed only for Redroid)",
+            required=False,
+        )
+        try:
+            art = self.settings.ensure_artifact_dir()
+            writable = os.access(art, os.W_OK)
+            add("artifact dir", writable, str(art.resolve()))
+        except OSError as exc:
+            add("artifact dir", False, str(exc))
+        return checks
+
+    def close(self) -> None:
+        self.diagnostics.stop_all()
+
+
+def report_summary(report: QAReport) -> str:
+    lines = [
+        f"QA verdict: {report.verdict.value} for {report.package} (session {report.session_id})",
+        f"steps={len(report.steps)} crashes={len(report.crashes)} non_fatal_errors={len(report.errors)} "
+        f"findings={len(report.findings)}",
+    ]
+    for c in report.crashes[:5]:
+        lines.append(c.summary())
+    if report.report_path:
+        lines.append(f"Report: {report.report_path}")
+    return "\n".join(lines)
+
+
+def crash_list_text(events: list[CrashEvent]) -> str:
+    if not events:
+        return "No crashes or ANRs detected."
+    return "\n\n".join(e.summary(max_frames=25) for e in events)
+
+
+__all__ = [
+    "DroidPilot",
+    "QARunner",
+    "QASession",
+    "crash_list_text",
+    "parse_monkey_output",
+    "render_report_markdown",
+    "report_summary",
+]

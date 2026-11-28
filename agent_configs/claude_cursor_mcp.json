@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "droidpilot": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/vcreator63722-cloud/DroidPilot",
+        "droidpilot-mcp"
+      ],
+      "env": {
+        "DROIDPILOT_ARTIFACT_DIR": "droidpilot_artifacts"
+      }
+    }
+  }
+}
